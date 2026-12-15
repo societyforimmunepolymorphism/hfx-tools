@@ -124,3 +124,53 @@ def test_unreadable_metadata_raises_config_error(tmp_path):
     except api.ConfigError:
         return
     raise AssertionError("expected ConfigError")
+
+
+def remote_doc(valid_doc: dict, url: str) -> Path:
+    valid_doc["metadata"]["frequencyLocation"] = url
+    valid_doc["metadata"]["frequencyFileHeader"] = {"Haplo": "haplotype", "Freq": "frequency"}
+    valid_doc.pop("frequencyData")
+    return valid_doc
+
+
+def test_remote_csv_columns_are_inspected(tmp_path, valid_doc, fetch_options):
+    from conftest import FakeOpener
+
+    url = "https://example.org/files/pop.csv"
+    opener = FakeOpener(b"Haplo,Freq,sample_id\nA*01:01,0.5,s1\nA*02:01,0.5,s2\n")
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps(remote_doc(valid_doc, url)))
+    report = api.detect_individual_level_data(path, fetch_options=fetch_options(opener))
+    assert report.rejected
+    assert {f.evidence["column"] for f in report.findings if "column" in f.evidence} == {
+        "sample_id"
+    }
+    assert opener.calls == 1  # header and rows share one download
+
+
+def test_remote_gzip_csv_columns_are_inspected(tmp_path, valid_doc, fetch_options):
+    import gzip
+
+    from conftest import FakeOpener
+
+    url = "https://example.org/files/pop.freqs.gz"
+    body = gzip.compress(b"Haplo,Freq,Genotype\nA*01:01,0.5,x\n")
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps(remote_doc(valid_doc, url)))
+    report = api.detect_individual_level_data(path, fetch_options=fetch_options(FakeOpener(body)))
+    assert "genotype_column" in codes(report)
+
+
+def test_remote_clean_csv_not_flagged_and_failure_is_unreadable(tmp_path, valid_doc, fetch_options):
+    import urllib.error
+
+    from conftest import FakeOpener
+
+    url = "https://example.org/files/pop.csv"
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps(remote_doc(valid_doc, url)))
+    ok = FakeOpener(b"Haplo,Freq\nA*01:01,1.0\n")
+    assert not api.detect_individual_level_data(path, fetch_options=fetch_options(ok)).flagged
+    err = urllib.error.HTTPError(url, 404, "nf", {}, None)  # type: ignore[arg-type]
+    bad = fetch_options(FakeOpener(err), cache_dir=tmp_path / "c2", retries=0)
+    assert "data_unreadable" in codes(api.detect_individual_level_data(path, fetch_options=bad))

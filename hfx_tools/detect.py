@@ -15,8 +15,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .io import iter_frequency_rows, open_text, parse_frequency_location, read_hfx_json
-from .remote import FetchOptions
+from .io import (
+    _location_suffix,
+    iter_frequency_rows,
+    open_text,
+    parse_frequency_location,
+    read_hfx_json,
+)
+from .remote import FetchError, FetchOptions, fetch_remote
 from .schema import validate_document
 
 REJECT = "reject"  # obvious individual-level data: stop the submission
@@ -211,7 +217,9 @@ def detect_individual_level_data_in_rows(
     return DetectionReport(findings)
 
 
-def _raw_columns(metadata_json: Path, doc: dict[str, Any]) -> list[str]:
+def _raw_columns(
+    metadata_json: Path, doc: dict[str, Any], fetch_options: FetchOptions | None = None
+) -> list[str]:
     """Column names of the frequency data, read from the header or the inline rows."""
     loc = (doc.get("metadata") or {}).get("frequencyLocation") or ""
     kind, val = parse_frequency_location(loc) if loc else ("none", None)
@@ -227,6 +235,14 @@ def _raw_columns(metadata_json: Path, doc: dict[str, Any]) -> list[str]:
         if path.suffix.lower() in (".csv", ".gz") and path.exists():
             with open_text(path) as f:
                 return list(next(csv.reader(f), []))
+    if kind == "http" and _location_suffix(loc) != ".parquet":
+        # Same download and cache as iter_frequency_rows, so the file is fetched once. A fetch
+        # failure is reported as data_unreadable by the row read, not here.
+        try:
+            with open_text(fetch_remote(loc, fetch_options)) as f:
+                return list(next(csv.reader(f), []))
+        except (FetchError, OSError, ValueError, csv.Error):
+            return []
     return []
 
 
@@ -245,10 +261,10 @@ def detect_individual_level_data_file(
     """
     metadata_json = Path(metadata_json)
     doc = read_hfx_json(metadata_json)
-    columns = _raw_columns(metadata_json, doc)
+    columns = _raw_columns(metadata_json, doc, fetch_options)
     try:
         rows = list(iter_frequency_rows(metadata_json, doc, fetch_options))
-    except (OSError, ValueError, KeyError, ImportError) as exc:
+    except (OSError, ValueError, KeyError, ImportError, FetchError) as exc:
         report = detect_individual_level_data_in_rows(doc, [], columns, config)
         report.findings.append(
             Finding(
